@@ -1,0 +1,135 @@
+---
+name: Repository security
+"on":
+  workflow_call:
+    inputs:
+      profile:
+        type: string
+        default: general
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    name: Policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check workflow pins and least privilege
+        env:
+          PROFILE: ${{ inputs.profile }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! /usr/bin/python3 -I -c 'import yaml'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y python3-yaml
+          fi
+          /usr/bin/python3 -I - <<'PY'
+          import os, re, yaml
+          from pathlib import Path
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+          require(os.environ['PROFILE'] in ('general','python','ansible','go'), 'Unsupported profile')
+          def image(value):
+              if isinstance(value, dict):
+                  value = value.get('image')
+              require(re.fullmatch(r'[^\s@]+@sha256:[0-9a-f]{64}', str(value)), 'Pin container image by digest')
+          def permissions(value):
+              require(value in ({}, {'contents': 'read'}, {'contents': 'none'}), 'Set explicit read-only permissions')
+          for path in Path('.github/workflows').glob('*.y*ml'):
+              require(not path.is_symlink(), 'Workflow symlink')
+              workflow = yaml.safe_load(path.read_text())
+              permissions(workflow.get('permissions'))
+              for job in workflow['jobs'].values():
+                  if 'permissions' in job:
+                      permissions(job['permissions'])
+                  if 'container' in job:
+                      image(job['container'])
+                  for service in job.get('services', {}).values():
+                      image(service)
+                  for step in [job, *job.get('steps', [])]:
+                      require(step.get('secrets') != 'inherit', 'Pass only named secrets')
+                      ref = step.get('uses', '')
+                      if ref.startswith('docker://'):
+                          image(ref[9:])
+                      elif ref and not ref.startswith('./'):
+                          require(re.fullmatch(r'[\w.-]+/[\w./-]+@[0-9a-f]{40}', ref), 'Pin actions by full SHA')
+                          if ref.lower().startswith('actions/checkout@'):
+                              require(step.get('with', {}).get('persist-credentials') is False, 'Disable checkout credentials')
+          if os.environ['PROFILE'] == 'ansible':
+              for name in ('requirements.yml','requirements.yaml','collections/requirements.yml'):
+                  if not Path(name).is_file():
+                      continue
+                  doc = yaml.safe_load(Path(name).read_text()) or {}
+                  for kind in ('roles', 'collections'):
+                      for dep in doc.get(kind, []):
+                          require(dep.get('type', dep.get('scm')) == 'git' and
+                                  re.fullmatch(r'https://github\.com/[\w.-]+/[\w.-]+\.git', dep.get('src', dep.get('name', ''))) and
+                                  re.fullmatch('[0-9a-f]{40}', str(dep.get('version',''))), 'Require a reviewed Git SHA')
+          if os.environ['PROFILE'] == 'python' and Path('pyproject.toml').exists():
+              require(any(Path(p).is_file() for p in ('uv.lock','poetry.lock','pdm.lock','requirements.lock')), 'Commit a lockfile')
+          PY
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Scan committed history with a verified Gitleaks archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools=$(mktemp -d)
+          curl --proto '=https' -fsSL --retry 3 --max-time 120 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$tools/archive"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $tools/archive" | sha256sum --check
+          tar -xzf "$tools/archive" -C "$tools" gitleaks
+          "$tools/gitleaks" git --redact=100 --no-banner --log-opts=HEAD .
+
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate
+
+  go:
+    name: Go modules
+    if: inputs.profile == 'go'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify module integrity and test the root module
+        env:
+          GOTOOLCHAIN: local
+          GOWORK: "off"
+        run: |
+          go mod tidy -diff
+          go mod verify
+          go test -mod=readonly ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
