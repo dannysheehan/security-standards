@@ -1,0 +1,112 @@
+---
+name: Offline analysis
+"on":
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  analyze:
+    name: Static analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify zizmor 1.33.1
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --proto-redir '=https' --retry 3 -fsSL \
+            https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz -o zizmor.tar.gz
+          echo '3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  zizmor.tar.gz' | sha256sum -c -
+          tar -xzf zizmor.tar.gz zizmor
+      - name: Check workflows and source without running project code
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir "$tmp/src"
+          touch "$tmp/src/.semgrepignore"
+          git ls-files -z | python3 -I -c '
+          import os, pathlib, shutil, sys
+          dest = pathlib.Path(sys.argv[1])
+          for raw in sys.stdin.buffer.read().split(b"\0"):
+              p = pathlib.Path(os.fsdecode(raw))
+              if not raw or not (p.suffix in {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".astro", ".sh", ".zsh"} or
+                                 p.name in {"action.yml", "action.yaml"} or
+                                 (p.parent == pathlib.Path(".github/workflows") and p.suffix in {".yml", ".yaml"})):
+                  continue
+              if p.is_symlink() or not p.is_file() or p.resolve() != pathlib.Path.cwd() / p:
+                  sys.exit("Expected a regular source file")
+              (dest / p).parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(p, dest / p)
+          ' "$tmp/src"
+          "$RUNNER_TEMP/zizmor" --offline --no-config --no-ignores --collect=all --min-severity medium "$tmp/src"
+          cat > "$tmp/rules.yml" <<'RULES'
+          rules:
+            - id: python-safe-serialization
+              languages: [python]
+              severity: ERROR
+              message: Use safe YAML parsing or a data-only format.
+              pattern-either:
+                - pattern: yaml.unsafe_load(...)
+                - pattern: yaml.load($DATA)
+                - pattern: pickle.loads(...)
+            - id: python-verify-tls
+              languages: [python]
+              severity: ERROR
+              message: Verify TLS certificates.
+              pattern-either:
+                - pattern: requests.$METHOD(..., verify=False, ...)
+                - pattern: ssl._create_unverified_context(...)
+            - id: python-no-runtime-code
+              languages: [python]
+              severity: ERROR
+              message: Avoid evaluating runtime strings as Python.
+              pattern-either:
+                - pattern: eval(...)
+                - pattern: exec(...)
+            - id: js-no-runtime-code
+              languages: [javascript, typescript]
+              severity: ERROR
+              message: Avoid dynamic JavaScript evaluation.
+              pattern-either:
+                - pattern: eval(...)
+                - pattern: new Function(...)
+            - id: js-verify-tls
+              languages: [javascript, typescript]
+              severity: ERROR
+              message: Keep TLS certificate validation enabled.
+              pattern: '({..., rejectUnauthorized: false, ...})'
+            - id: astro-escaped-content
+              languages: [generic]
+              paths:
+                include: ["*.astro"]
+              severity: ERROR
+              message: Use escaped interpolation for request data.
+              pattern-regex: 'set:html\s*=\s*\{\s*Astro\.(request|url|params)\b'
+            - id: shell-verify-download
+              languages: [generic]
+              paths:
+                include: ["*.sh", "*.zsh"]
+              severity: ERROR
+              message: Verify downloads before executing them.
+              pattern-regex: '(?m)^\s*(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b'
+          RULES
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$tmp:/scan:ro" -w /scan/src \
+            --entrypoint semgrep semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 \
+            scan --config /scan/rules.yml --metrics=off --disable-version-check --disable-nosem \
+            --no-git-ignore --strict --error --max-target-bytes=0 --json . > "$tmp/result.json" || {
+              python3 -I - "$tmp/result.json" <<'SUMMARY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          for finding in report["results"]:
+              print(finding["check_id"], repr(finding["path"]), finding["start"]["line"])
+          print("Analysis failed. Scanner errors:", len(report["errors"]))
+          SUMMARY
+              exit 1
+            }

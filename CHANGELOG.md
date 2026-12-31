@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Add offline static analysis for private repositories and bootstrap callers.
+
 Check private CI secret scans, separate disabled and unreadable alert sources, and monitor updater evidence in weekly reviews.
 
 ## 1.0.0

@@ -7,6 +7,8 @@ name: Validate standards
 permissions:
   contents: read
 jobs:
+  analysis:
+    uses: ./.github/workflows/static.yml
   security:
     uses: ./.github/workflows/baseline.yml
   tests:
