@@ -159,6 +159,24 @@ def secret_check(root, expected, sha, issues):
     return results
 
 
+def actions_drift(root, expected, issues):
+    try:
+        target = audit.actions_target(expected)
+        current = audit.actions_settings(root)
+    except (RuntimeError, ValueError, TypeError):
+        issues.append("Actions permissions or approved publisher list unreadable")
+        return None
+    if current["token"] != target["token"]:
+        issues.append("Actions default token or PR approval setting changed")
+    if current["policy"].get("enabled") is not True:
+        issues.append("Actions disabled or status unknown")
+    if current["policy"].get("sha_pinning_required") is not True:
+        issues.append("Actions full SHA enforcement missing")
+    if current.get("selection") != target["selection"]:
+        issues.append("Actions publisher restrictions differ from reviewed list")
+    return current
+
+
 def inspect(repo, expected, now, first_due=None):
     name = repo["name"]
     root = "repos/" + repo["full_name"]
@@ -195,6 +213,10 @@ def inspect(repo, expected, now, first_due=None):
         if count != "0" and (public or count == "unknown" or kind == "dependabot" or count[0].isdigit()):
             issues.append(kind + " alerts " + count)
     result = dict(name=name, issues=issues, alerts=alerts)
+    if "action_repositories" in expected:
+        result["actions"] = actions_drift(root, expected["action_repositories"], issues)
+    elif "visibility" in expected:
+        issues.append("Actions publisher baseline missing")
     if not head:
         if expected.get("empty"):
             response = audit.api(root + "/commits?per_page=1", True)

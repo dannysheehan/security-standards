@@ -31,6 +31,39 @@ def pages(path):
         page += 1
 
 
+def actions_target(repositories):
+    """Accept only reviewed owner/repository names, never pattern input."""
+    if not isinstance(repositories, list) or any(
+        not isinstance(name, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", name
+        ) or name.split("/")[1] in (".", "..") for name in repositories
+    ):
+        raise ValueError("Expected explicit action repositories")
+    return {
+        "policy": {"enabled": True, "allowed_actions": "selected", "sha_pinning_required": True},
+        "token": {"default_workflow_permissions": "read", "can_approve_pull_request_reviews": False},
+        "selection": {"github_owned_allowed": True, "verified_allowed": False,
+                      "patterns_allowed": sorted({name + "@*" for name in repositories})},
+    }
+
+
+def actions_settings(root):
+    endpoint = root + "/actions/permissions"
+    policy = api(endpoint, True)
+    token = api(endpoint + "/workflow", True)
+    if not policy or not token:
+        raise RuntimeError("Cannot read Actions or token permissions")
+    policy = dict(policy)
+    policy.pop("selected_actions_url", None)
+    result = dict(policy=policy, token=token)
+    if policy.get("allowed_actions") == "selected":
+        selection = api(endpoint + "/selected-actions", True)
+        if not selection or "patterns_allowed" not in selection:
+            raise RuntimeError("Cannot read selected Actions")
+        result["selection"] = dict(selection, patterns_allowed=sorted(selection["patterns_allowed"] or []))
+    return result
+
+
 def alert_counts(root, kind):
     proc = subprocess.run(["gh", "api", "--paginate", "--slurp",
                            f"{root}/{kind}/alerts?state=open&per_page=100"], capture_output=True)
