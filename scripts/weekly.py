@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Compare current GitHub controls with a reviewed, private JSON baseline."""
+import argparse
+import concurrent.futures
+import datetime as dt
+import json
+import re
+import sys
+from pathlib import Path
+from urllib.parse import quote
+
+import audit
+
+
+def drift(expected, rules):
+    if rules is None:
+        return ["Rules unavailable"]
+    issues = []
+    types = {rule["type"] for rule in rules}
+    for kind in sorted({"pull_request", "deletion", "non_fast_forward"} - types):
+        issues.append("Missing rule " + kind)
+    checks = {(c["context"], c.get("integration_id")) for rule in rules
+              for c in rule.get("parameters", {}).get("required_status_checks", [])}
+    if not checks:
+        issues.append("No required checks in active rulesets")
+    for name, app in expected.get("checks", {}).items():
+        if (name, app) not in checks:
+            issues.append("Missing or wrong app for " + name)
+    for rule in rules:
+        if rule["type"] == "pull_request":
+            params = rule["parameters"]
+            if params.get("required_approving_review_count", 0) < expected.get("reviews", 0):
+                issues.append("Review count reduced")
+    for kind in sorted(set(expected.get("rules", [])) - types):
+        issues.append("Lost " + kind)
+    return issues
+
+
+def audit_health(root, expected, branch, now, first_due=None):
+    path = expected.get("workflow")
+    if not path:
+        return "unregistered", ["Register the weekly audit"]
+    endpoint = root + "/actions/workflows/" + quote(path, safe="")
+    workflow = audit.api(endpoint, True)
+    if not workflow or workflow.get("state") != "active":
+        return "unavailable", ["Audit disabled, missing or unreadable"]
+    query = endpoint + "/runs?event=schedule&branch=" + branch + "&per_page=10"
+    result = audit.api(query, True)
+    if result is None:
+        return "unknown", ["Scheduled runs unreadable"]
+    runs = result["workflow_runs"]
+    due = None
+    if first_due:
+        first = dt.datetime.fromisoformat(first_due)
+        if now >= first:
+            week = dt.timedelta(days=7)
+            due = first + ((now - first) // week) * week
+        elif not runs:
+            return "awaiting first schedule", []
+    if not runs:
+        return "none", ["No scheduled audit yet"]
+    run = runs[0]
+    status = run["conclusion"] or run["status"]
+    issues = []
+    when = dt.datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+    if now - when > dt.timedelta(days=8) or (due and when < due - dt.timedelta(days=1)):
+        issues.append("Scheduled audit overdue")
+    if status != "success":
+        issues.append("Latest scheduled audit " + status)
+    else:
+        artifacts = audit.api(root + "/actions/runs/" + str(run["id"]) + "/artifacts", True)
+        prefix = "sbom-" + run["head_sha"] + "-"
+        if artifacts is None:
+            issues.append("Artifact list unreadable")
+        elif not any(a["name"].startswith(prefix) and not a["expired"] and a["size_in_bytes"] > 0
+                     for a in artifacts["artifacts"]):
+            issues.append("Matching SBOM artifact missing")
+    return str(run["id"]), issues
+
+
+def inspect(repo, expected, now, first_due=None):
+    name = repo["name"]
+    root = "repos/" + repo["full_name"]
+    issues = []
+    if expected is None:
+        issues.append("New or unregistered repository")
+        expected = {}
+    if repo["archived"]:
+        return dict(name=name, issues=issues + ["Archived since baseline"])
+    if repo["visibility"] != expected.get("visibility", repo["visibility"]):
+        issues.append("Visibility changed")
+    branch = quote(repo["default_branch"], safe="")
+    if expected.get("branch", repo["default_branch"]) != repo["default_branch"]:
+        issues.append("Default branch changed")
+    head = audit.api(root + "/branches/" + branch, True)
+    if not head and not expected.get("empty"):
+        issues.append("Default branch missing or unreadable")
+    elif head and not head["protected"]:
+        issues.append("Branch unprotected")
+    if head and expected.get("empty"):
+        issues.append("First branch created, bootstrap required")
+    alerts = {"dependabot": audit.alert_counts(root, "dependabot")}
+    public = repo["visibility"] == "public"
+    if public:
+        cfg = (audit.api(root, True) or {}).get("security_and_analysis") or {}
+        for key in ("secret_scanning", "secret_scanning_push_protection"):
+            if (cfg.get(key) or {}).get("status") != "enabled":
+                issues.append(key + " disabled or unknown")
+        if not (audit.api(root + "/private-vulnerability-reporting", True) or {}).get("enabled"):
+            issues.append("Private reporting disabled or unknown")
+    for kind in ("secret-scanning", "code-scanning"):
+        alerts[kind] = audit.alert_counts(root, kind)
+    for kind, count in alerts.items():
+        if count != "0" and (public or kind == "dependabot" or count[0].isdigit()):
+            issues.append(kind + " alerts " + count)
+    result = dict(name=name, issues=issues, alerts=alerts)
+    if not head:
+        if expected.get("empty"):
+            response = audit.api(root + "/commits?per_page=1", True)
+            if response or repo.get("size") != 0:
+                issues.append("Expected empty repository needs review")
+            result["audit"] = "awaiting first branch"
+        return result
+    issues.extend(drift(expected, audit.api(root + "/rules/branches/" + branch, True)))
+    if expected.get("classic"):
+        classic = audit.api(root + "/branches/" + branch + "/protection", True)
+        if not classic:
+            issues.append("Classic protection missing or unreadable")
+        elif classic_controls(classic) != expected["classic"]:
+            issues.append("Classic protection changed")
+    result["audit"], problems = audit_health(root, expected, branch, now, first_due)
+    issues.extend(problems)
+    if expected.get("languages"):
+        scans = audit.api(root + "/code-scanning/analyses?ref=refs/heads/" + branch + "&per_page=100", True)
+        active = {a["category"].split(":")[-1] for a in scans or []
+                  if a["tool"]["name"] == "CodeQL" and not a["error"]
+                  and a["commit_sha"] == head["commit"]["sha"]}
+        for language in sorted(set(expected["languages"]) - active):
+            issues.append("Current CodeQL analysis missing or pending for " + language)
+    return result
+
+
+def classic_controls(data):
+    checks = data.get("required_status_checks") or {}
+    reviews = data.get("required_pull_request_reviews")
+    return dict(strict=checks.get("strict"), checks={c["context"]: c.get("app_id")
+                for c in checks.get("checks", [])}, reviews=reviews and reviews.get("required_approving_review_count"),
+                **{key: (data.get(key) or {}).get("enabled") for key in
+                   ("allow_force_pushes", "allow_deletions", "enforce_admins")})
+
+
+def compare(config, repos, now):
+    owner = config["owner"].lower()
+    excluded = {n.lower() for n in config.get("exclude", [])}
+    baseline = config["repositories"]
+    visible = {r["name"]: r for r in repos if r["owner"]["login"].lower() == owner
+               and r["name"].lower() not in excluded}
+    names = sorted({n for n in baseline if n.lower() not in excluded}
+                   | {n for n, r in visible.items() if not r["archived"]})
+
+    def one(name):
+        if name not in visible:
+            return dict(name=name, issues=["Missing, renamed or access lost"])
+        try:
+            return inspect(visible[name], baseline.get(name), now, config.get("first_due"))
+        except (RuntimeError, ValueError, KeyError, TypeError, OSError):
+            return dict(name=name, issues=["Incomplete API response, investigate"])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(one, names))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("baseline", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    config = json.loads(args.baseline.read_text())
+    if not config["repositories"] or audit.api("user")["login"].lower() != config["owner"].lower():
+        sys.exit("Check the approved baseline and authenticated account")
+    repos = list(audit.pages("user/repos?affiliation=owner"))
+    if not repos:
+        sys.exit("Empty repository listing")
+    now = dt.datetime.now(dt.timezone.utc)
+    rows = compare(config, repos, now)
+    args.output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.output.stat().st_mode & 0o077:
+        sys.exit("Report directory must be private")
+    folder = args.output / now.strftime("%Y%m%dT%H%M%SZ")
+    folder.mkdir(mode=0o700)
+    (folder / "inventory.json").write_text(json.dumps(rows, indent=2) + "\n")
+    flagged = [r for r in rows if r["issues"]]
+    waiting = sum(r.get("audit") == "awaiting first schedule" for r in rows)
+    empty = sum(r.get("audit") == "awaiting first branch" for r in rows)
+    restricted = sum(any(v in ("unknown", "disabled") for v in r.get("alerts", {}).values()) for r in rows)
+    lines = ["# Weekly GitHub review", "", now.isoformat(), "",
+             f"{len(rows)} repositories reviewed, {len(flagged)} need attention.", "",
+             f"{waiting} awaiting the first weekly run, {empty} awaiting an initial branch.",
+             f"{restricted} repositories have disabled or unknown alert sources. See inventory.json for coverage.",
+             "The scheduled audit check verifies artifact metadata only.", ""]
+    for row in flagged:
+        lines.extend(["## " + row["name"], ""])
+        lines.extend("- " + issue for issue in row["issues"])
+        if re.fullmatch(r"\d+", row.get("audit", "")):
+            lines.append(f"- [Audit run](https://github.com/{config['owner']}/{row['name']}/actions/runs/{row['audit']})")
+        lines.append("")
+    (folder / "report.md").write_text("\n".join(lines))
+    print(folder / "report.md")
+
+
+if __name__ == "__main__":
+    main()
