@@ -98,3 +98,18 @@ file list or hash before accepting it. The report never changes this mapping.
 The bootstrap `--apply` step enables Dependabot alerts and automatic security
 pull requests, then verifies the enabled and paused flags. Preview remains
 read-only. This does not grant automatic merge permissions.
+
+For private repositories, register the exact required `Secret scan` check
+name (including any reusable workflow prefix) and app ID under `checks`.
+The weekly review checks its result on the current default branch commit.
+It lists disabled native alert sources separately and flags unreadable ones.
+A successful CI scan does not provide native push protection or code analysis.
+
+For Renovate files in `update_files` the report checks for an open bot-owned
+Dependency Dashboard. An unchanged dashboard cannot prove a recent run.
+For weekly Dependabot version updates, set `dependabot_jobs` to the expected
+GitHub job names before the update suffix, for example
+`["github_actions in /.", "uv in /."]`. The latest matching bot job must
+succeed within eight days. Omit security-only ecosystems. The checks inspect
+the first 100 open bot issues, dynamic runs or latest checks per repository.
+Missing evidence requires review, including possible GitHub naming changes.

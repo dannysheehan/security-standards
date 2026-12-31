@@ -101,6 +101,64 @@ def updater_issues(root, expected, sha):
     return issues
 
 
+def bot_health(root, expected, now, issues):
+    evidence = {}
+    files = expected.get("update_files", {})
+    if any("renovate" in path for path in files):
+        items = audit.api(root + "/issues?state=open&creator=renovate%5Bbot%5D&per_page=100", True)
+        if items is None:
+            issues.append("Renovate dashboard unreadable")
+            return evidence
+        for item in items:
+            if item["user"]["login"] != "renovate[bot]" or "pull_request" in item:
+                continue
+            if re.search(r"config(uration)? (warning|error)|action required", item["title"], re.I):
+                issues.append("Renovate configuration needs attention")
+            if item["title"] == "Dependency Dashboard":
+                evidence["dashboard"] = dict(number=item["number"], updated_at=item["updated_at"])
+        if "dashboard" not in evidence:
+            issues.append("Renovate dashboard missing, verify app access")
+    if expected.get("dependabot_jobs"):
+        data = audit.api(root + "/actions/runs?event=dynamic&per_page=100", True)
+        if data is None:
+            issues.append("Dependabot runs unreadable")
+            return evidence
+        for job in expected["dependabot_jobs"]:
+            matches = [r for r in data["workflow_runs"]
+                       if r["path"] == "dynamic/dependabot/dependabot-updates"
+                       and (r.get("actor") or {}).get("login") == "dependabot[bot]"
+                       and r["name"].startswith(job + " - Update #")]
+            if not matches:
+                issues.append("No matching Dependabot run for " + job)
+                continue
+            latest = max(matches, key=lambda r: (r["created_at"], r["id"]))
+            evidence[job] = {k: latest[k] for k in ("created_at", "id", "conclusion")}
+            when = dt.datetime.fromisoformat(latest["created_at"].replace("Z", "+00:00"))
+            if now - when > dt.timedelta(days=8):
+                issues.append("Dependabot run overdue for " + job)
+            if latest["conclusion"] != "success":
+                issues.append("Dependabot run failed or pending for " + job)
+    return evidence
+
+
+def secret_check(root, expected, sha, issues):
+    checks = {k: v for k, v in expected.get("checks", {}).items()
+              if k.split(" / ")[-1] == "Secret scan"}
+    if not checks:
+        issues.append("No CI secret scan registered")
+        return {}
+    data = audit.api(root + "/commits/" + sha + "/check-runs?filter=latest&per_page=100", True)
+    results = {}
+    for name, app in checks.items():
+        runs = [r for r in (data or {}).get("check_runs", [])
+                if r["name"] == name and r["app"]["id"] == app and r["head_sha"] == sha]
+        latest = max(runs, key=lambda r: r["id"], default={})
+        results[name] = latest.get("conclusion") or "pending or unavailable"
+        if results[name] != "success":
+            issues.append("Current CI secret scan " + results[name])
+    return results
+
+
 def inspect(repo, expected, now, first_due=None):
     name = repo["name"]
     root = "repos/" + repo["full_name"]
@@ -134,7 +192,7 @@ def inspect(repo, expected, now, first_due=None):
     for kind in ("secret-scanning", "code-scanning"):
         alerts[kind] = audit.alert_counts(root, kind)
     for kind, count in alerts.items():
-        if count != "0" and (public or kind == "dependabot" or count[0].isdigit()):
+        if count != "0" and (public or count == "unknown" or kind == "dependabot" or count[0].isdigit()):
             issues.append(kind + " alerts " + count)
     result = dict(name=name, issues=issues, alerts=alerts)
     if not head:
@@ -144,6 +202,9 @@ def inspect(repo, expected, now, first_due=None):
                 issues.append("Expected empty repository needs review")
             result["audit"] = "awaiting first branch"
         return result
+    result["updater"] = bot_health(root, expected, now, issues)
+    if not public:
+        result["ci_secret_scan"] = secret_check(root, expected, head["commit"]["sha"], issues)
     issues.extend(updater_issues(root, expected, head["commit"]["sha"]))
     issues.extend(drift(expected, audit.api(root + "/rules/branches/" + branch, True)))
     if expected.get("classic"):
@@ -218,10 +279,19 @@ def main():
     empty = sum(r.get("audit") == "awaiting first branch" for r in rows)
     restricted = sum(any(v in ("unknown", "disabled") for v in r.get("alerts", {}).values()) for r in rows)
     lines = ["# Weekly GitHub review", "", now.isoformat(), "",
-             f"{len(rows)} repositories reviewed, {len(flagged)} need attention.", "",
+             f"{len(rows)} repositories reviewed, repositories needing attention — {len(flagged)}.", "",
              f"{waiting} awaiting the first weekly run, {empty} awaiting an initial branch.",
              f"{restricted} repositories have disabled or unknown alert sources. See inventory.json for coverage.",
              "The scheduled audit check verifies artifact metadata only.", ""]
+    if restricted:
+        lines.extend(["## Alert coverage", "",
+                      "CI secret checks cover a commit. They do not replace native scanning or push protection.", ""])
+        for row in rows:
+            gaps = [k + " " + v for k, v in row.get("alerts", {}).items() if v in ("disabled", "unknown")]
+            if gaps:
+                status = ", ".join(row.get("ci_secret_scan", {}).values()) or "no result"
+                lines.append("- " + row["name"] + " — " + ", ".join(gaps) + ", CI secret scan " + status)
+        lines.append("")
     for row in flagged:
         lines.extend(["## " + row["name"], ""])
         lines.extend("- " + issue for issue in row["issues"])

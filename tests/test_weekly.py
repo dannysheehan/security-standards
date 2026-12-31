@@ -66,3 +66,48 @@ class Weekly(unittest.TestCase):
         self.assertTrue(problems([], "2030-01-09T00:00:00+00:00"))
         stale = dict(created_at="2030-01-02T22:00:00Z", head_sha="abc", id=1, conclusion="success")
         self.assertIn("Scheduled audit overdue", problems([stale], "2030-01-03T00:00:00+00:00"))
+
+    @patch.object(weekly.audit.subprocess, "run")
+    def test_disabled_vs_unreadable(self, call):
+        call.return_value.returncode = 1
+        for message, expected in [(b"Code scanning is not enabled", "disabled"),
+                                  (b"Secret scanning is disabled", "disabled"),
+                                  (b"Forbidden", "unknown")]:
+            call.return_value.stderr = message
+            self.assertEqual(weekly.audit.alert_counts("root", "code-scanning"), expected)
+
+    @patch.object(weekly.audit, "api")
+    def test_secret_check_identity_and_head(self, api):
+        check = dict(name="security / Secret scan", id=1, app=dict(id=15368),
+                     head_sha="abc", conclusion="success")
+        expected = dict(checks={check["name"]: 15368})
+        for change in [{}, dict(app=dict(id=9)), dict(head_sha="old"), dict(conclusion="skipped")]:
+            api.return_value = dict(check_runs=[dict(check, **change)])
+            issues = []
+            weekly.secret_check("root", expected, "abc", issues)
+            self.assertEqual(bool(issues), bool(change))
+
+    @patch.object(weekly.audit, "api")
+    def test_dashboard(self, api):
+        config = dict(update_files={"renovate.json": "abc"})
+        dashboard = dict(title="Dependency Dashboard", number=3, updated_at="2030-01-09",
+                         user=dict(login="renovate[bot]"))
+        for items in [[dashboard], [], None, [dict(dashboard, pull_request={})],
+                      [dict(dashboard, user=dict(login="other"))]]:
+            api.return_value = items
+            issues = []
+            weekly.bot_health("root", config, self.now, issues)
+            self.assertEqual(bool(issues), items != [dashboard])
+
+    @patch.object(weekly.audit, "api")
+    def test_dependabot_latest_per_job(self, api):
+        job = "uv in /."
+        run = dict(id=2, name=job + " - Update #3", path="dynamic/dependabot/dependabot-updates",
+                   actor=dict(login="dependabot[bot]"), created_at="2030-01-09T00:00:00Z",
+                   conclusion="success")
+        for change in [{}, dict(path="other"), dict(actor=None), dict(conclusion="failure"),
+                       dict(created_at="2029-12-01T00:00:00Z"), dict(name="other")]:
+            api.return_value = dict(workflow_runs=[dict(run, **change)])
+            issues = []
+            weekly.bot_health("root", dict(dependabot_jobs=[job]), self.now, issues)
+            self.assertEqual(bool(issues), bool(change))

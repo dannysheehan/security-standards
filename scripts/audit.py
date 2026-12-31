@@ -35,7 +35,7 @@ def alert_counts(root, kind):
     proc = subprocess.run(["gh", "api", "--paginate", "--slurp",
                            f"{root}/{kind}/alerts?state=open&per_page=100"], capture_output=True)
     if proc.returncode:
-        if b"disabled" in proc.stderr.lower():
+        if b"disabled" in proc.stderr.lower() or b"scanning is not enabled" in proc.stderr.lower():
             return "disabled"
         return "unknown"
     counts = [x.get("security_advisory", {}).get("severity", "")
