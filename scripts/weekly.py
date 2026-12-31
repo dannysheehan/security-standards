@@ -78,6 +78,29 @@ def audit_health(root, expected, branch, now, first_due=None):
     return str(run["id"]), issues
 
 
+def updater_issues(root, expected, sha):
+    issues = []
+    if expected.get("security_fixes"):
+        fixes = audit.api(root + "/automated-security-fixes", True)
+        if not fixes or not {"enabled", "paused"} <= fixes.keys():
+            issues.append("Dependabot security update status unknown")
+        elif not fixes["enabled"]:
+            issues.append("Dependabot security updates disabled")
+        elif fixes["paused"]:
+            issues.append("Dependabot security updates paused")
+    if expected.get("update_files"):
+        tree = audit.api(root + "/git/trees/" + sha + "?recursive=1", True)
+        if not tree or tree.get("truncated"):
+            issues.append("Updater configuration inventory incomplete")
+        else:
+            pattern = r"(?:\.github/)?\.?renovate(?:rc)?(?:\.jsonc?)?|\.github/dependabot\.ya?ml"
+            actual = {item["path"]: item["sha"] for item in tree["tree"]
+                      if item["type"] == "blob" and re.fullmatch(pattern, item["path"])}
+            if actual != expected["update_files"]:
+                issues.append("Updater configuration added, removed or changed since review")
+    return issues
+
+
 def inspect(repo, expected, now, first_due=None):
     name = repo["name"]
     root = "repos/" + repo["full_name"]
@@ -121,6 +144,7 @@ def inspect(repo, expected, now, first_due=None):
                 issues.append("Expected empty repository needs review")
             result["audit"] = "awaiting first branch"
         return result
+    issues.extend(updater_issues(root, expected, head["commit"]["sha"]))
     issues.extend(drift(expected, audit.api(root + "/rules/branches/" + branch, True)))
     if expected.get("classic"):
         classic = audit.api(root + "/branches/" + branch + "/protection", True)

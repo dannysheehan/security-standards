@@ -87,7 +87,7 @@ def main():
     public = repo["visibility"] == "public"
     names = checks(a.profile, public)
     print(repo["full_name"], repo["default_branch"], repo["visibility"])
-    print("Enable Dependabot alerts" + (" and public secret scanning, push protection and private reporting" if public else ""))
+    print("Enable Dependabot alerts and automatic security PRs" + (" and public secret scanning, push protection and private reporting" if public else ""))
     print(json.dumps(rules(names), indent=2))
     if a.write:
         sha = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
@@ -105,6 +105,10 @@ def main():
             write("PUT", root+"/private-vulnerability-reporting")
             write("PATCH", root, {"security_and_analysis": {key: {"status": "enabled"} for key in
                   ("secret_scanning", "secret_scanning_push_protection")}})
+        write("PUT", root+"/automated-security-fixes")
+        fixes = api(root+"/automated-security-fixes")
+        if not fixes.get("enabled") or fixes.get("paused") is not False:
+            p.error("Dependabot security updates are disabled, paused or unverified")
     if a.enforce is not None:
         pr = api(f"{root}/pulls/{a.enforce}")
         if pr["base"]["ref"] != repo["default_branch"] or pr["head"]["repo"]["id"] != repo["id"]:

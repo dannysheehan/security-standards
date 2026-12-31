@@ -88,3 +88,13 @@ Optionally set top-level `first_due` to the first expected completion deadline
 with a UTC offset, for example `2030-01-07T10:00:00+10:00`. The reporter then
 expects a scheduled run started within the 24 hours leading up to each weekly
 deadline or later. Without this setting a missing or eight-day-old run is flagged.
+
+For projects using automatic security fixes, set `security_fixes` to true in
+the private baseline. The weekly report flags paused, disabled or unreadable
+security update settings. The optional `update_files` mapping records each
+reviewed Renovate and Dependabot path and its Git blob SHA. Review a changed
+file list or hash before accepting it. The report never changes this mapping.
+
+The bootstrap `--apply` step enables Dependabot alerts and automatic security
+pull requests, then verifies the enabled and paused flags. Preview remains
+read-only. This does not grant automatic merge permissions.
