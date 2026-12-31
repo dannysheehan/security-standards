@@ -32,6 +32,7 @@ class Coverage(unittest.TestCase):
         for flags, paused in [([], False), (["--apply"], False), (["--apply"], True)]:
             with patch.object(sys, "argv", ["bootstrap.py", "owner/name", *flags]), \
                     patch.object(bootstrap, "api", side_effect=[repo, dict(enabled=True, paused=paused)]), \
+                    patch.object(bootstrap, "actions_settings", return_value=bootstrap.actions_target([])), \
                     patch.object(bootstrap, "write") as write, patch("builtins.print"):
                 if paused:
                     with patch("sys.stderr"), self.assertRaises(SystemExit):

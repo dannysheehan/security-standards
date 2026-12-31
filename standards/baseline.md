@@ -46,3 +46,15 @@ Review bot ownership during onboarding and whenever a package manager changes.
 
 - [Renovate shared presets](https://docs.renovatebot.com/config-presets/)
 - [Dependabot update options](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference)
+
+## Actions publisher policy
+
+Use selected actions with GitHub-authored actions enabled. Disable blanket
+Marketplace verified-creator access. Allow third-party repositories individually
+after reviewing their source and nested actions. Require full commit SHA pins
+in repository settings and retain the workflow guard for reusable workflows.
+Use read-only defaults and disable Actions creation and approval of PRs.
+Keep stricter policies and review required third-party changes separately
+from the PR requesting access. Review the approved list weekly.
+
+- [GitHub Actions repository settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository)

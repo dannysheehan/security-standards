@@ -25,6 +25,23 @@ python3 scripts/bootstrap.py OWNER/NAME --profile go --enforce 123
 
 Replace 123 with the first passing same-repository PR number. Verify the proposed checks and visibility first. The enforcement step creates an additive ruleset only after the named checks succeed. Existing rulesets are never replaced. For a private repository generated from a public template, regenerate the audit expectations without public dependency review before enforcing. For default branches containing slashes, verify branch audit API paths before rollout.
 
+### Actions permissions
+
+Review the default branch, nested actions, reusable workflows and pending
+changes before applying settings. Bootstrap proposes read-only default tokens,
+disables Actions PR creation and approval, and requires full action SHAs.
+It selects GitHub-authored actions and disables blanket verified-creator
+access. Same-owner access follows GitHub’s repository policy.
+
+For a public caller repeat `--allow-action OWNER/REPO` for each reviewed
+third-party action repository in both preview and apply. Omission means
+no third-party entries. The tool does not discover dependencies for you.
+GitHub applies the custom patterns to public repositories. Review private
+dependencies separately. Existing disabled, local-only or differing selected
+policies require separate review. The API uses separate writes for the mode
+and the list. If verification fails, inspect the live list before retrying.
+Run an audit and exercise the permitted actions in CI after the change.
+
 ## Shared workflows
 
 - `baseline.yml` checks caller workflows for least privilege, pinned actions, pinned job images and disabled checkout credential persistence. It also checks secrets, dependency changes on public PRs and profile-specific requirements.
@@ -59,6 +76,7 @@ Example private baseline for one project
     "project": {
       "branch": "main",
       "visibility": "public",
+      "action_repositories": [],
       "workflow": "security.yml",
       "checks": {"security / Policy": 15368, "security / Secret scan": 15368, "security / Dependency review": 15368},
       "languages": ["actions"],
@@ -133,3 +151,11 @@ templates. Keep native scanning and the separate secret check where available.
 
 Review tool versions, hashes and rule changes together. Test clean and failing
 fixtures and inspect skipped files before updating caller pins.
+
+
+For each weekly baseline entry, including empty repositories, record
+`action_repositories` as a list of reviewed third-party repositories, for
+example `["astral-sh/setup-uv"]`. Use `[]` when none are needed. The reporter
+flags missing baselines, unreadable permissions, unwanted publishers, missing
+approvals in the list, disabled SHA enforcement and changed token defaults.
+A live settings change never approves itself.

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from audit import api, pages
+from audit import actions_settings, actions_target, api, pages
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "dannysheehan/security-standards"
@@ -74,6 +74,25 @@ def write(method, endpoint, payload=None):
     subprocess.run(cmd, input=json.dumps(payload) if payload is not None else None, text=True, check=True)
 
 
+def apply_actions(root, current, target):
+    if actions_settings(root) != current:
+        raise RuntimeError("Actions settings changed since preview")
+    policy = current["policy"]
+    if not policy.get("enabled") or policy.get("allowed_actions") not in ("all", "selected"):
+        raise RuntimeError("Preserve disabled or local-only Actions settings")
+    if policy["allowed_actions"] == "selected" and current["selection"] != target["selection"]:
+        raise RuntimeError("Review existing publisher restrictions separately")
+    endpoint = root + "/actions/permissions"
+    if current["token"] != target["token"]:
+        write("PUT", endpoint + "/workflow", target["token"])
+    if policy != target["policy"]:
+        write("PUT", endpoint, target["policy"])
+    if policy["allowed_actions"] == "all":
+        write("PUT", endpoint + "/selected-actions", target["selection"])
+    if actions_settings(root) != target:
+        raise RuntimeError("Actions policy verification failed")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("repo")
@@ -81,6 +100,8 @@ def main():
     p.add_argument("--write", type=Path, metavar="CHECKOUT")
     p.add_argument("--apply", action="store_true", help="enable public security features and Dependabot")
     p.add_argument("--enforce", type=int, metavar="PR", help="require verified check names from a passing PR")
+    p.add_argument("--allow-action", action="append", default=[], metavar="OWNER/REPO",
+                   help="reviewed third-party action repository, repeat for each public-repo dependency")
     a = p.parse_args()
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", a.repo):
         p.error("Expected OWNER/NAME")
@@ -89,6 +110,14 @@ def main():
     if repo["archived"] or repo["fork"]:
         p.error("Review archived repositories and forks separately")
     public = repo["visibility"] == "public"
+    if a.allow_action and not public:
+        p.error("Review private third-party dependencies separately")
+    try:
+        target = actions_target(a.allow_action)
+    except ValueError as exc:
+        p.error(str(exc))
+    current = actions_settings(root)
+    print(json.dumps({"current_actions": current, "proposed_actions": target}, indent=2))
     names = checks(a.profile, public)
     print(repo["full_name"], repo["default_branch"], repo["visibility"])
     print("Enable Dependabot alerts and automatic security PRs" + (" and public secret scanning, push protection and private reporting" if public else ""))
@@ -104,6 +133,7 @@ def main():
         with path.open("x") as output:
             output.write(render(a.profile, sha, public))
     if a.apply:
+        apply_actions(root, current, target)
         write("PUT", root+"/vulnerability-alerts")
         if public:
             write("PUT", root+"/private-vulnerability-reporting")
