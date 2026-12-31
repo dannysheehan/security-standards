@@ -16,7 +16,7 @@ RULE = "Shared repository security"
 
 def checks(profile, public):
     return ["security / Policy", "security / Secret scan"] + (
-        ["security / Dependency review"] if public else []) + (
+        ["security / Dependency review"] if public else ["analysis / Static analysis"]) + (
         ["security / Go modules"] if profile == "go" else [])
 
 
@@ -24,6 +24,10 @@ def render(profile, sha, public, minute=17):
     if not re.fullmatch(r"[0-9a-f]{40}", sha) or profile not in PROFILES:
         raise ValueError("Use a reviewed full commit SHA and supported profile")
     names = json.dumps(checks(profile, public))
+    analysis = "" if public else f"""  analysis:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    uses: {SOURCE}/.github/workflows/static.yml@{sha}
+"""
     return f"""---
 name: Shared repository security
 "on":
@@ -36,7 +40,7 @@ name: Shared repository security
 permissions:
   contents: read
 jobs:
-  security:
+{analysis}  security:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     uses: {SOURCE}/.github/workflows/baseline.yml@{sha}
     with:

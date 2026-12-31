@@ -40,3 +40,23 @@ class Standard(unittest.TestCase):
         rule = bootstrap.rules(["guard"])
         self.assertEqual(rule["conditions"]["ref_name"]["include"], ["~DEFAULT_BRANCH"])
         self.assertEqual(rule["rules"][-1]["parameters"]["required_status_checks"][0]["integration_id"], 15368)
+
+    def test_offline_analysis(self):
+        sha = "b" * 40
+        private = yaml.safe_load(bootstrap.render("python", sha, False))
+        self.assertTrue(private["jobs"]["analysis"]["uses"].endswith("/static.yml@" + sha))
+        self.assertIn("analysis / Static analysis", private["jobs"]["audit"]["with"]["required-checks"])
+        self.assertNotIn("analysis", yaml.safe_load(bootstrap.render("python", sha, True))["jobs"])
+        job = yaml.safe_load((ROOT / ".github/workflows/static.yml").read_text())
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        steps = job["jobs"]["analyze"]["steps"]
+        self.assertFalse(steps[0]["with"]["persist-credentials"])
+        self.assertIn("sha256sum -c -", steps[1]["run"])
+        code = steps[-1]["run"]
+        for flag in ("--network none", "--no-ignores", "--offline", "--metrics=off",
+                     "--disable-nosem", "--strict --error", "--cap-drop ALL", ":/scan:ro"):
+            self.assertIn(flag, code)
+        self.assertRegex(code, r"semgrep/semgrep:[0-9.]+@sha256:[a-f0-9]{64}\b")
+        rules = yaml.safe_load(code.split("<<'RULES'\n")[1].split("\nRULES")[0])["rules"]
+        self.assertEqual(len({rule["id"] for rule in rules}), 7)
+        self.assertTrue(all(rule["severity"] == "ERROR" for rule in rules))
