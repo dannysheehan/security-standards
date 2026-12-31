@@ -15,6 +15,7 @@ class Standard(unittest.TestCase):
     def test_caller(self):
         for profile in bootstrap.PROFILES:
             caller = yaml.safe_load(bootstrap.render(profile, "a"*40, True))
+            self.assertEqual(caller["on"]["push"]["branches"], ["main", "master"])
             self.assertEqual(caller["permissions"], {"contents": "read"})
             self.assertTrue(caller["jobs"]["security"]["uses"].endswith("@"+"a"*40))
         with self.assertRaises(ValueError):
