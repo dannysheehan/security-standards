@@ -1,0 +1,14 @@
+---
+name: Verify the standards repository
+"on":
+  schedule:
+    - cron: "13 21 * * 0"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    uses: ./.github/workflows/audit.yml
+    with:
+      required-checks: '["security / Policy","security / Secret scan","security / Dependency review","Standards tests"]'
+      require-pr: true
