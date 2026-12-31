@@ -29,6 +29,7 @@ name: Shared repository security
 "on":
   pull_request:
   push:
+    branches: [main, master]
   schedule:
     - cron: "{minute} 22 * * 0"
   workflow_dispatch:
