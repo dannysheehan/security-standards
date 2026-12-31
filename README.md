@@ -36,3 +36,55 @@ Replace 123 with the first passing same-repository PR number. Verify the propose
 Review a standard change on a branch, run `actionlint` and `python3 -m unittest discover -s tests` with PyYAML installed and verify CI. Pilot an updated SHA on two consumers before a wider rollout. Roll back by reverting the caller pin in a PR. Review workflow identity and checks before changing branch controls. Never remove a working required check until its replacement passes.
 
 Install the optional Codex skill by symlinking the reviewed `skills/github-security` folder under `~/.agents/skills/`. Review upgrades before updating that checkout.
+
+## Weekly account report
+
+Run the reporter from a reviewed copy of this repository with the GitHub CLI
+signed in as the account owner. It uses the current CLI identity for reads.
+Do not give a repository workflow an account-wide token. Keep the baseline
+and reports in a private directory outside all checkouts.
+
+```zsh
+umask 077
+python3 -B scripts/weekly.py "$HOME/github-review/baseline.json" "$HOME/github-review/reports"
+```
+
+Example private baseline for one project
+
+```json
+{
+  "owner": "example",
+  "exclude": [],
+  "repositories": {
+    "project": {
+      "branch": "main",
+      "visibility": "public",
+      "workflow": "security.yml",
+      "checks": {"security / Policy": 15368, "security / Secret scan": 15368, "security / Dependency review": 15368},
+      "languages": ["actions"],
+      "reviews": 0,
+      "rules": []
+    }
+  }
+}
+```
+
+Use the actual weekly workflow filename, required check names and issuing
+app IDs. Record extra ruleset types under `rules` and the minimum required
+approvals under `reviews`. For repositories with classic protection, the
+optional `classic` field takes the reviewed output of `classic_controls`.
+For an empty repository set `empty` to true and specify its visibility.
+Review new and missing repositories before changing the baseline. The tool
+never updates it automatically.
+
+Schedule after the weekly workflows. A successful invocation writes a dated
+Markdown report and JSON inventory even when there are findings. Check the
+report contents. Treat a failed invocation or missing report as a monitoring
+failure. A manual dispatch does not count as a scheduled run. The artifact
+check compares the commit in the name and checks size and expiry. Use the
+separate SHA-256 verification procedure for artifact contents.
+
+Optionally set top-level `first_due` to the first expected completion deadline
+with a UTC offset, for example `2030-01-07T10:00:00+10:00`. The reporter then
+expects a scheduled run started within the 24 hours leading up to each weekly
+deadline or later. Without this setting a missing or eight-day-old run is flagged.
