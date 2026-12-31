@@ -21,3 +21,28 @@ Enable Dependabot alerts, native secret scanning and push protection where suppo
 ## Review cycle
 
 Run the read-only branch control and SPDX export weekly. Review the account inventory weekly for unregistered repositories, missed scans, credential risk and expired exceptions. Prioritise active exposures and critical advisories, then absent protections and other dependency alerts. Verify reports against GitHub when access is incomplete. A passing guard cannot defend against edits to its own workflow by an authorised maintainer. Review workflow diffs carefully.
+
+## Dependency update ownership
+
+Use one routine updater per package ecosystem. Keep GitHub Dependabot alerts
+and automated security fixes enabled separately. Require manual review and
+successful CI for every merge. Security fixes do not wait for the routine
+update window. Treat missing registry timestamps as a reason to inspect the
+source and digest before approving.
+
+For Renovate projects, extend this repository's `renovate.json` at a reviewed
+full commit SHA using `github>OWNER/security-standards:renovate#SHA`. The
+preset also governs this repository. It assumes Dependabot security fixes
+are enabled. Verify that setting when creating a project. Keep local custom
+managers, digest checks, required companion checksums and tighter limits.
+Group routine minor and patch changes by manager and review majors separately.
+Check the dashboard after changing a preset reference.
+
+For Dependabot projects, use weekly version updates with a seven-day cooldown
+and groups restricted to minor and patch version updates. Keep lockfile-aware
+ecosystems such as uv. Where Renovate owns version updates, set any retained
+Dependabot version PR limits to zero and verify security updates remain enabled.
+Review bot ownership during onboarding and whenever a package manager changes.
+
+- [Renovate shared presets](https://docs.renovatebot.com/config-presets/)
+- [Dependabot update options](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference)
