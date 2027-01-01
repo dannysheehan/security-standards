@@ -44,6 +44,7 @@ ecosystems such as uv. Where Renovate owns version updates, set any retained
 Dependabot version PR limits to zero and verify security updates remain enabled.
 Review bot ownership during onboarding and whenever a package manager changes.
 
+- [Mend Renovate administration and troubleshooting](mend-renovate.md)
 - [Renovate shared presets](https://docs.renovatebot.com/config-presets/)
 - [Dependabot update options](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference)
 

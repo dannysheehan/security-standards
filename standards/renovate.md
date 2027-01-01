@@ -6,6 +6,11 @@ runs the repository's checks. You decide whether to merge, defer or investigate.
 You can merge a good bot PR directly. A replacement PR is useful when several
 files must change together and the bot has only worked out part of the change.
 
+**Where does Renovate run?** Mend runs the updater for us. GitHub hosts
+the dashboard, PRs and CI results. See [Mend Renovate administration and
+troubleshooting](mend-renovate.md) for a diagram, a portal walkthrough and
+the Proxmox example.
+
 ## Why use it?
 
 Imagine a workflow that uses a third-party GitHub Action. A version label such

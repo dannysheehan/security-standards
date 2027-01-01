@@ -4,6 +4,8 @@ A shared baseline for personal repositories. Read [the standard](standards/basel
 
 New to dependency updates? Start with [A practical introduction to Renovate](standards/renovate.md) for a weekly review checklist and a worked example.
 
+Use the [Mend Renovate administration guide](standards/mend-renovate.md) to understand the hosted service, check a new repository or troubleshoot a missing PR.
+
 ## Inventory
 
 Use Python 3.10 or later and an authenticated GitHub CLI with read access. Keep reports outside version control. To inspect just one repository add `--repo OWNER/NAME`.
