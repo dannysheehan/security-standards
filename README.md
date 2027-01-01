@@ -2,6 +2,8 @@
 
 A shared baseline for personal repositories. Read [the standard](standards/baseline.md) before adopting it. Review the code at a signed commit and use its full SHA in each caller. Keep tokens read-only and never pass inherited secrets.
 
+New to dependency updates? Start with [A practical introduction to Renovate](standards/renovate.md) for a weekly review checklist and a worked example.
+
 ## Inventory
 
 Use Python 3.10 or later and an authenticated GitHub CLI with read access. Keep reports outside version control. To inspect just one repository add `--repo OWNER/NAME`.
