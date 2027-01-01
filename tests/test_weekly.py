@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -27,7 +28,8 @@ class Weekly(unittest.TestCase):
 
     @patch.object(weekly.audit, "alert_counts", return_value="0")
     @patch.object(weekly.audit, "api", return_value=None)
-    def test_inventory(self, api, counts):
+    @patch.object(weekly, "dependency_prs", side_effect=RuntimeError)
+    def test_inventory(self, prs, api, counts):
         config = dict(owner="owner", exclude=["ignored"], repositories={"gone": {}})
         repos = [dict(owner={"login": owner}, name=name, archived=archived,
                       full_name=f"{owner}/{name}", default_branch="main", visibility="private")
@@ -37,6 +39,8 @@ class Weekly(unittest.TestCase):
         self.assertEqual([r["name"] for r in results], ["gone", "new"])
         self.assertIn("New or unregistered repository", results[1]["issues"])
         self.assertEqual(api.call_count, 1)
+        prs.assert_called_once_with("owner", "new")
+        self.assertIn("Dependency PR inventory unavailable", results[1]["issues"])
 
     def test_scheduled_audit(self):
         run = dict(created_at="2030-01-09T00:00:00Z", head_sha="abc", id=42, conclusion="success")
@@ -111,3 +115,45 @@ class Weekly(unittest.TestCase):
             issues = []
             weekly.bot_health("root", dict(dependabot_jobs=[job]), self.now, issues)
             self.assertEqual(bool(issues), bool(change))
+
+
+class DependencyReview(unittest.TestCase):
+    @patch.object(weekly.subprocess, "run")
+    def test_pages_and_authors(self, run):
+        def page(number, kind, login):
+            commit = dict(oid="abc", statusCheckRollup=None)
+            pr = dict(number=number, title="Upgrade", isDraft=False, mergeStateStatus="UNKNOWN",
+                      author=dict(__typename=kind, login=login), commits=dict(nodes=[dict(commit=commit)]))
+            return dict(data=dict(repository=dict(pullRequests=dict(nodes=[pr]))))
+
+        run.return_value.returncode = 0
+        run.return_value.stdout = json.dumps([page(1, "User", "renovate"), page(2, "Bot", "renovate"),
+                                              page(3, "Bot", "dependabot"), page(4, "Bot", "other")])
+        prs = weekly.dependency_prs("owner", "project")
+        self.assertEqual([p["number"] for p in prs], [2, 3])
+        self.assertIn("--paginate", run.call_args.args[0])
+        self.assertEqual(weekly.triage(prs[0]), "Waiting or blocked")
+        run.return_value.stdout = '[{"errors":[{}]}]'
+        with self.assertRaises(ValueError):
+            weekly.dependency_prs("owner", "project")
+
+    def test_triage(self):
+        pr = dict(number=3, title="Bump tool from 9.1 to 10.0", merge="CLEAN", draft=False, status="SUCCESS")
+        self.assertIn("major", weekly.triage(pr))
+        self.assertIn("major", weekly.triage(dict(pr, title="Update tool to v12.x")))
+        self.assertIn("Passing", weekly.triage(dict(pr, title="Bump tool from 10.0 to 10.1")))
+        for change in [dict(merge="BLOCKED"), dict(status="PENDING"), dict(draft=True)]:
+            self.assertIn("Waiting", weekly.triage(dict(pr, **change)))
+        for change in [dict(merge="DIRTY"), dict(status="FAILURE")]:
+            self.assertEqual(weekly.triage(dict(pr, **change)), "Investigate")
+
+    def test_summary(self):
+        pr = dict(number=7, title="Update [link](https://example.com)", merge="CLEAN",
+                  draft=False, status="SUCCESS")
+        rows = [dict(name="project", alerts=dict(dependabot="1 high=1"), dependency_prs=[pr]),
+                dict(name="missing")]
+        report = " ".join(weekly.dependency_summary("owner", rows))
+        self.assertIn("1 high=1", report)
+        self.assertIn("project/pull/7", report)
+        self.assertNotIn("[link](", report)
+        self.assertIn("inventory unavailable", report)
