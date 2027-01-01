@@ -5,6 +5,7 @@ import concurrent.futures
 import datetime as dt
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote
@@ -256,6 +257,83 @@ def classic_controls(data):
                    ("allow_force_pushes", "allow_deletions", "enforce_admins")})
 
 
+def dependency_prs(owner, name):
+    """Read all open bot PRs and the aggregate status of each latest commit."""
+    query = """
+    query($owner:String!, $repo:String!, $endCursor:String) {
+      repository(owner:$owner, name:$repo) {
+        pullRequests(states:OPEN, first:50, after:$endCursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            number title author { __typename login } isDraft mergeStateStatus
+            commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
+          }
+        }
+      }
+    }"""
+    result = subprocess.run(
+        ["gh", "api", "graphql", "--paginate", "--slurp", "-f", "query=" + query,
+         "-f", "owner=" + owner, "-f", "repo=" + name], capture_output=True)
+    if result.returncode:
+        raise RuntimeError("Dependency PR query failed")
+    pages = json.loads(result.stdout)
+    if not pages:
+        raise ValueError("No PR response")
+    pulls = []
+    for page in pages:
+        if page.get("errors"):
+            raise ValueError("Partial PR response")
+        for pr in page["data"]["repository"]["pullRequests"]["nodes"]:
+            author = pr["author"] or {}
+            if author.get("__typename") != "Bot" or author["login"] not in ("renovate", "dependabot"):
+                continue
+            commit = pr["commits"]["nodes"][0]["commit"]
+            pulls.append(dict(number=int(pr["number"]), title=pr["title"], bot=author["login"],
+                              sha=commit["oid"], status=(commit["statusCheckRollup"] or {}).get("state"),
+                              merge=pr["mergeStateStatus"], draft=pr["isDraft"]))
+    return pulls
+
+
+def triage(pr):
+    if pr["status"] in ("FAILURE", "ERROR") or pr["merge"] in ("DIRTY", "UNSTABLE"):
+        return "Investigate"
+    if pr["status"] != "SUCCESS" or pr["merge"] != "CLEAN" or pr["draft"]:
+        return "Waiting or blocked"
+    # Titles give hints only. A grouped PR can contain several different upgrades.
+    versions = re.search(r"\bfrom v?(\d+)[.\w-]* to v?(\d+)\b", pr["title"], re.I)
+    if (versions and int(versions[2]) > int(versions[1])) or re.search(
+            r"\bto v?\d+\.x\b|\bmajor\b", pr["title"], re.I):
+        return "Plan a possible major upgrade"
+    return "Passing checks, review the diff"
+
+
+def dependency_summary(owner, rows):
+    lines = ["## Dependency review", ""]
+    for row in rows:
+        count = row.get("alerts", {}).get("dependabot", "")
+        if re.match(r"^[1-9]", count):
+            lines.append(f"- [{row['name']} alerts](https://github.com/{owner}/{row['name']}/security/dependabot) — {count}")
+    groups = {}
+    for row in rows:
+        name = row["name"]
+        if row.get("dependency_prs") is None:
+            lines.append(f"- {name} — dependency PR inventory unavailable")
+            continue
+        for pr in row["dependency_prs"]:
+            title = re.sub(r"([^\w .,:/-])", r"\\\1", " ".join(pr["title"].split()))
+            number = pr["number"]
+            link = f"[{name} #{number}](https://github.com/{owner}/{name}/pull/{number})"
+            status = pr["status"] or "no checks"
+            groups.setdefault(triage(pr), []).append(f"- {link} — {title} ({status}, {pr['merge']})")
+    lines.extend(["", f"Open Renovate and Dependabot PRs found — {sum(map(len, groups.values()))}.",
+                  "Major upgrade hints use titles only. Check the diff and release notes before merging.", ""])
+    for category in ("Investigate", "Waiting or blocked", "Plan a possible major upgrade",
+                     "Passing checks, review the diff"):
+        if category in groups:
+            lines.extend(["### " + category, "", *groups[category], ""])
+    return lines
+
+
 def compare(config, repos, now):
     owner = config["owner"].lower()
     excluded = {n.lower() for n in config.get("exclude", [])}
@@ -269,9 +347,14 @@ def compare(config, repos, now):
         if name not in visible:
             return dict(name=name, issues=["Missing, renamed or access lost"])
         try:
-            return inspect(visible[name], baseline.get(name), now, config.get("first_due"))
+            row = inspect(visible[name], baseline.get(name), now, config.get("first_due"))
         except (RuntimeError, ValueError, KeyError, TypeError, OSError):
-            return dict(name=name, issues=["Incomplete API response, investigate"])
+            row = dict(name=name, issues=["Incomplete API response, investigate"])
+        try:
+            row["dependency_prs"] = dependency_prs(owner, name)
+        except (RuntimeError, ValueError, KeyError, TypeError, OSError, IndexError):
+            row["issues"].append("Dependency PR inventory unavailable")
+        return row
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         return list(pool.map(one, names))
@@ -305,6 +388,7 @@ def main():
              f"{waiting} awaiting the first weekly run, {empty} awaiting an initial branch.",
              f"{restricted} repositories have disabled or unknown alert sources. See inventory.json for coverage.",
              "The scheduled audit check verifies artifact metadata only.", ""]
+    lines.extend(dependency_summary(config["owner"], rows))
     if restricted:
         lines.extend(["## Alert coverage", "",
                       "CI secret checks cover a commit. They do not replace native scanning or push protection.", ""])

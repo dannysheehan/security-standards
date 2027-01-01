@@ -68,6 +68,15 @@ umask 077
 python3 -B scripts/weekly.py "$HOME/github-review/baseline.json" "$HOME/github-review/reports"
 ```
 
+The dependency review section lists open Dependabot alerts and groups open
+Renovate and Dependabot PRs by the latest commit checks and merge status.
+Address failures and conflicts first. Review waiting and blocked PRs separately.
+A title can suggest a major upgrade, but grouped changes and unconventional
+titles can hide one. Read the diff even when checks pass. Check the repository
+dashboard for updates still awaiting approval. The inventory records the
+observed PR head SHA and flags unavailable queries. The reporter never approves,
+rebases or merges PRs. Repository exclusions apply to this section too.
+
 Example private baseline for one project
 
 ```json
