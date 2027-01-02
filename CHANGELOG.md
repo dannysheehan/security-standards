@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Separate private scanner limitations from gaps and verify required private CI static analysis.
+
 Enforce Actions publisher restrictions, SHA pinning and token defaults during bootstrap and monitor weekly drift.
 
 Add offline static analysis for private repositories and bootstrap callers.
