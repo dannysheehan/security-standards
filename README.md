@@ -132,9 +132,22 @@ read-only. This does not grant automatic merge permissions.
 
 For private repositories, register the exact required `Secret scan` check
 name (including any reusable workflow prefix) and app ID under `checks`.
-The weekly review checks its result on the current default branch commit.
-It lists disabled native alert sources separately and flags unreadable ones.
-A successful CI scan does not provide native push protection or code analysis.
+Register applicable `Static analysis` checks the same way. The report verifies
+each registered scan on the current default branch commit and checks that
+the active rules still require it from the expected app.
+
+The inventory records `coverage` separately from open alerts and other findings.
+
+- `available` means the alert sources returned counts. Check findings for open alerts.
+- `private` identifies disabled native scanners on a known private repository
+  with passing, enforced CI scans. The report explicitly shows whether static
+  analysis is registered. CI covers one commit and cannot provide push protection.
+- `empty` separates known empty private repositories pending their first branch.
+- `review` flags gaps such as unknown responses, disabled Dependabot, disabled
+  public scanners or missing, unenforced or unsuccessful registered scans.
+
+Disabled and unknown sources have no alert count. Review the findings even
+when the scanner limitation is expected.
 
 For Renovate files in `update_files` the report checks for an open bot-owned
 Dependency Dashboard. An unchanged dashboard cannot prove a recent run.

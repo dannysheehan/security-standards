@@ -13,6 +13,11 @@ from urllib.parse import quote
 import audit
 
 
+def required_checks(rules):
+    return {(c["context"], c.get("integration_id")) for rule in rules
+            for c in rule.get("parameters", {}).get("required_status_checks", [])}
+
+
 def drift(expected, rules):
     if rules is None:
         return ["Rules unavailable"]
@@ -20,8 +25,7 @@ def drift(expected, rules):
     types = {rule["type"] for rule in rules}
     for kind in sorted({"pull_request", "deletion", "non_fast_forward"} - types):
         issues.append("Missing rule " + kind)
-    checks = {(c["context"], c.get("integration_id")) for rule in rules
-              for c in rule.get("parameters", {}).get("required_status_checks", [])}
+    checks = required_checks(rules)
     if not checks:
         issues.append("No required checks in active rulesets")
     for name, app in expected.get("checks", {}).items():
@@ -142,22 +146,74 @@ def bot_health(root, expected, now, issues):
     return evidence
 
 
-def secret_check(root, expected, sha, issues):
-    checks = {k: v for k, v in expected.get("checks", {}).items()
-              if k.split(" / ")[-1] == "Secret scan"}
-    if not checks:
-        issues.append("No CI secret scan registered")
-        return {}
+def ci_scans(root, expected, sha, issues):
+    results = {"Secret scan": {}, "Static analysis": {}}
     data = audit.api(root + "/commits/" + sha + "/check-runs?filter=latest&per_page=100", True)
-    results = {}
-    for name, app in checks.items():
+    for name, app in expected.get("checks", {}).items():
+        kind = name.split(" / ")[-1]
+        if kind not in results:
+            continue
         runs = [r for r in (data or {}).get("check_runs", [])
-                if r["name"] == name and r["app"]["id"] == app and r["head_sha"] == sha]
+                if r["name"] == name and app and (r.get("app") or {}).get("id") == app
+                and r["head_sha"] == sha]
         latest = max(runs, key=lambda r: r["id"], default={})
-        results[name] = latest.get("conclusion") or "pending or unavailable"
-        if results[name] != "success":
-            issues.append("Current CI secret scan " + results[name])
+        status = latest.get("conclusion") or "pending or unavailable"
+        results[kind][name] = status
+        if status != "success":
+            issues.append("Current CI " + name + " " + status)
+    if not results["Secret scan"]:
+        issues.append("No CI secret scan registered")
     return results
+
+
+def confirmed_empty(root):
+    response = subprocess.run(["gh", "api", root + "/commits?per_page=1"], capture_output=True)
+    return (response.returncode != 0 and b"HTTP 409" in response.stderr
+            and b"git repository is empty" in response.stderr.lower())
+
+
+def coverage(row, visibility, expected):
+    alerts = row.get("alerts")
+    if not alerts:
+        return "review"
+    if ("unknown" in alerts.values() or alerts["dependabot"] == "disabled"
+            or row.get("scan_issues")):
+        return "review"
+    if row.get("audit") == "awaiting first branch":
+        return "empty" if visibility == expected.get("visibility") == "private" else "review"
+    if "disabled" not in alerts.values():
+        return "available"
+    if visibility != "private" or expected.get("visibility") != visibility:
+        return "review"
+    if not row.get("ci_secret_scan") or expected.get("languages") or expected.get("empty"):
+        return "review"
+    return "private"
+
+
+def coverage_summary(rows):
+    lines = []
+    for key, title in [("review", "Scanner coverage needing review"),
+                       ("private", "Expected private scanner limitations"),
+                       ("empty", "Empty repositories awaiting setup")]:
+        group = [r for r in rows if r["coverage"] == key]
+        if not group:
+            continue
+        lines.extend([f"## {title} ({len(group)})", ""])
+        for row in group:
+            details = [k + " " + v for k, v in row.get("alerts", {}).items()
+                       if v in ("disabled", "unknown")]
+            if not row.get("alerts"):
+                details.append("alert inventory unavailable")
+            if "ci_secret_scan" in row:
+                for field, label in [("ci_secret_scan", "CI secret scan"),
+                                     ("ci_static_analysis", "CI static analysis")]:
+                    details.append(label + " " + (", ".join(row[field].values()) or "not registered"))
+            lines.append("- " + row["name"] + " — " + (", ".join(details) or "see findings below"))
+        lines.append("")
+    if lines:
+        lines.extend(["Disabled sources have no alert count. CI checks cover one commit and "
+                      "do not replace native scanning or push protection.", ""])
+    return lines
 
 
 def actions_drift(root, expected, issues):
@@ -201,11 +257,12 @@ def inspect(repo, expected, now, first_due=None):
         issues.append("First branch created, bootstrap required")
     alerts = {"dependabot": audit.alert_counts(root, "dependabot")}
     public = repo["visibility"] == "public"
+    scan_issues = []
     if public:
         cfg = (audit.api(root, True) or {}).get("security_and_analysis") or {}
         for key in ("secret_scanning", "secret_scanning_push_protection"):
             if (cfg.get(key) or {}).get("status") != "enabled":
-                issues.append(key + " disabled or unknown")
+                scan_issues.append(key + " disabled or unknown")
         if not (audit.api(root + "/private-vulnerability-reporting", True) or {}).get("enabled"):
             issues.append("Private reporting disabled or unknown")
     for kind in ("secret-scanning", "code-scanning"):
@@ -213,23 +270,34 @@ def inspect(repo, expected, now, first_due=None):
     for kind, count in alerts.items():
         if count != "0" and (public or count == "unknown" or kind == "dependabot" or count[0].isdigit()):
             issues.append(kind + " alerts " + count)
-    result = dict(name=name, issues=issues, alerts=alerts)
+    result = dict(name=name, issues=issues, alerts=alerts, scan_issues=scan_issues)
     if "action_repositories" in expected:
         result["actions"] = actions_drift(root, expected["action_repositories"], issues)
     elif "visibility" in expected:
         issues.append("Actions publisher baseline missing")
     if not head:
         if expected.get("empty"):
-            response = audit.api(root + "/commits?per_page=1", True)
-            if response or repo.get("size") != 0:
+            if repo.get("size") != 0 or not confirmed_empty(root):
                 issues.append("Expected empty repository needs review")
-            result["audit"] = "awaiting first branch"
+            else:
+                result["audit"] = "awaiting first branch"
+        if "audit" not in result:
+            scan_issues.append("Cannot verify scans without a readable default branch")
+        issues.extend(scan_issues)
         return result
     result["updater"] = bot_health(root, expected, now, issues)
     if not public:
-        result["ci_secret_scan"] = secret_check(root, expected, head["commit"]["sha"], issues)
+        scans = ci_scans(root, expected, head["commit"]["sha"], scan_issues)
+        result["ci_secret_scan"] = scans["Secret scan"]
+        result["ci_static_analysis"] = scans["Static analysis"]
     issues.extend(updater_issues(root, expected, head["commit"]["sha"]))
-    issues.extend(drift(expected, audit.api(root + "/rules/branches/" + branch, True)))
+    rules = audit.api(root + "/rules/branches/" + branch, True)
+    issues.extend(drift(expected, rules))
+    if not public:
+        required = required_checks(rules or [])
+        for name in (*scans["Secret scan"], *scans["Static analysis"]):
+            if (name, expected["checks"][name]) not in required:
+                scan_issues.append("CI scan enforcement unverified for " + name)
     if expected.get("classic"):
         classic = audit.api(root + "/branches/" + branch + "/protection", True)
         if not classic:
@@ -239,12 +307,13 @@ def inspect(repo, expected, now, first_due=None):
     result["audit"], problems = audit_health(root, expected, branch, now, first_due)
     issues.extend(problems)
     if expected.get("languages"):
-        scans = audit.api(root + "/code-scanning/analyses?ref=refs/heads/" + branch + "&per_page=100", True)
-        active = {a["category"].split(":")[-1] for a in scans or []
+        analyses = audit.api(root + "/code-scanning/analyses?ref=refs/heads/" + branch + "&per_page=100", True)
+        active = {a["category"].split(":")[-1] for a in analyses or []
                   if a["tool"]["name"] == "CodeQL" and not a["error"]
                   and a["commit_sha"] == head["commit"]["sha"]}
         for language in sorted(set(expected["languages"]) - active):
-            issues.append("Current CodeQL analysis missing or pending for " + language)
+            scan_issues.append("Current CodeQL analysis missing or pending for " + language)
+    issues.extend(scan_issues)
     return result
 
 
@@ -345,11 +414,14 @@ def compare(config, repos, now):
 
     def one(name):
         if name not in visible:
-            return dict(name=name, issues=["Missing, renamed or access lost"])
+            return dict(name=name, coverage="review", issues=["Missing, renamed or access lost"])
         try:
             row = inspect(visible[name], baseline.get(name), now, config.get("first_due"))
         except (RuntimeError, ValueError, KeyError, TypeError, OSError):
             row = dict(name=name, issues=["Incomplete API response, investigate"])
+        row["coverage"] = coverage(row, visible[name]["visibility"], baseline.get(name, {}))
+        if row["coverage"] == "review" and not row["issues"]:
+            row["issues"].append("Review scanner coverage")
         try:
             row["dependency_prs"] = dependency_prs(owner, name)
         except (RuntimeError, ValueError, KeyError, TypeError, OSError, IndexError):
@@ -382,22 +454,14 @@ def main():
     flagged = [r for r in rows if r["issues"]]
     waiting = sum(r.get("audit") == "awaiting first schedule" for r in rows)
     empty = sum(r.get("audit") == "awaiting first branch" for r in rows)
-    restricted = sum(any(v in ("unknown", "disabled") for v in r.get("alerts", {}).values()) for r in rows)
+    gaps = sum(r["coverage"] == "review" for r in rows)
     lines = ["# Weekly GitHub review", "", now.isoformat(), "",
              f"{len(rows)} repositories reviewed, repositories needing attention — {len(flagged)}.", "",
              f"{waiting} awaiting the first weekly run, {empty} awaiting an initial branch.",
-             f"{restricted} repositories have disabled or unknown alert sources. See inventory.json for coverage.",
+             f"Scanner coverage needs review in {gaps} repositories.",
              "The scheduled audit check verifies artifact metadata only.", ""]
     lines.extend(dependency_summary(config["owner"], rows))
-    if restricted:
-        lines.extend(["## Alert coverage", "",
-                      "CI secret checks cover a commit. They do not replace native scanning or push protection.", ""])
-        for row in rows:
-            gaps = [k + " " + v for k, v in row.get("alerts", {}).items() if v in ("disabled", "unknown")]
-            if gaps:
-                status = ", ".join(row.get("ci_secret_scan", {}).values()) or "no result"
-                lines.append("- " + row["name"] + " — " + ", ".join(gaps) + ", CI secret scan " + status)
-        lines.append("")
+    lines.extend(coverage_summary(rows))
     for row in flagged:
         lines.extend(["## " + row["name"], ""])
         lines.extend("- " + issue for issue in row["issues"])

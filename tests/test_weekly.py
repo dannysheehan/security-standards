@@ -88,8 +88,67 @@ class Weekly(unittest.TestCase):
         for change in [{}, dict(app=dict(id=9)), dict(head_sha="old"), dict(conclusion="skipped")]:
             api.return_value = dict(check_runs=[dict(check, **change)])
             issues = []
-            weekly.secret_check("root", expected, "abc", issues)
+            weekly.ci_scans("root", expected, "abc", issues)
             self.assertEqual(bool(issues), bool(change))
+
+    @patch.object(weekly.subprocess, "run")
+    def test_confirmed_empty(self, run):
+        run.return_value.returncode = 1
+        for message, expected in [(b"gh: Git Repository is empty. (HTTP 409)", True),
+                                  (b"conflict (HTTP 409)", False), (b"timeout", False)]:
+            run.return_value.stderr = message
+            self.assertEqual(weekly.confirmed_empty("root"), expected)
+
+    def test_coverage(self):
+        alerts = {"dependabot": "0", "secret-scanning": "disabled", "code-scanning": "disabled"}
+        expected = dict(visibility="private")
+        row = dict(name="example", alerts=alerts, ci_secret_scan={"Secret scan": "success"},
+                   ci_static_analysis={})
+        self.assertEqual(weekly.coverage(row, "private", expected), "private")
+        self.assertIn("CI static analysis not registered",
+                      str(weekly.coverage_summary([dict(row, coverage="private")])))
+        for visibility, baseline in [("public", dict(visibility="public")), ("private", {}),
+                                     ("private", dict(visibility="public"))]:
+            self.assertEqual(weekly.coverage(row, visibility, baseline), "review")
+        for change in [dict(alerts=dict(alerts, dependabot="disabled")),
+                       dict(alerts=dict(alerts, **{"code-scanning": "unknown"})),
+                       dict(scan_issues=["pending"]), dict(ci_secret_scan={}), dict(alerts={})]:
+            self.assertEqual(weekly.coverage(dict(row, **change), "private", expected), "review")
+        empty = dict(alerts=alerts, audit="awaiting first branch")
+        self.assertEqual(weekly.coverage(empty, "private", dict(expected, empty=True)), "empty")
+
+    @patch.object(weekly, "bot_health", return_value={})
+    @patch.object(weekly, "updater_issues", return_value=[])
+    @patch.object(weekly, "audit_health", return_value=("ok", []))
+    @patch.object(weekly.audit, "alert_counts")
+    @patch.object(weekly.audit, "api")
+    def test_private_scans(self, api, counts, *_):
+        expected = dict(visibility="private", checks={"Secret scan": 1, "analysis / Static analysis": 1})
+        repo = dict(name="project", full_name="owner/project", archived=False,
+                    visibility="private", default_branch="main")
+        counts.side_effect = lambda root, kind: "1 high=1" if kind == "dependabot" else "disabled"
+        runs = [dict(name=name, app=dict(id=1), id=1, head_sha="abc", conclusion="success")
+                for name in expected["checks"]]
+        checks = [dict(context=r["name"], integration_id=1) for r in runs]
+
+        def inspect():
+            api.side_effect = [dict(protected=True, commit=dict(sha="abc")), dict(check_runs=runs),
+                               [dict(type="required_status_checks", parameters=dict(required_status_checks=checks))]]
+            row = weekly.inspect(repo, expected, self.now)
+            self.assertIn("dependabot alerts 1 high=1", row["issues"])
+            return weekly.coverage(row, "private", expected)
+
+        self.assertEqual(inspect(), "private")
+        for change in [dict(app=dict(id=2)), dict(head_sha="stale"), dict(conclusion="failure"),
+                       dict(conclusion=None)]:
+            original = runs[1]
+            runs[1] = dict(original, **change)
+            self.assertEqual(inspect(), "review")
+            runs[1] = original
+        checks.pop()
+        self.assertEqual(inspect(), "review")
+        runs.pop()
+        self.assertEqual(inspect(), "review")
 
     @patch.object(weekly.audit, "api")
     def test_dashboard(self, api):
